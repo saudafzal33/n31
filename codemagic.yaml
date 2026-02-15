@@ -1,0 +1,135 @@
+workflows:
+  android-debug:
+    name: Android Debug APK
+    max_build_duration: 90
+    environment:
+      flutter: stable
+      vars:
+        BACKEND_BASE_URL: "https://example.com"
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: "main"
+          include: true
+          source: true
+    scripts:
+      - name: Resolve project directory
+        script: |
+          set -e
+          if [ -f "pubspec.yaml" ]; then
+            echo "Flutter project: repo root"
+            echo "PROJECT_DIR=." >> $CM_ENV
+          elif [ -f "nutriwalk_ai/pubspec.yaml" ]; then
+            echo "Flutter project: nutriwalk_ai/"
+            echo "PROJECT_DIR=nutriwalk_ai" >> $CM_ENV
+          else
+            echo "ERROR: pubspec.yaml not found in repo root or nutriwalk_ai/"
+            ls -la
+            exit 1
+          fi
+
+      - name: Flutter version
+        script: |
+          set -e
+          cd "$PROJECT_DIR"
+          flutter --version
+          flutter doctor -v
+
+      - name: Ensure Flutter project structure (generate android/ if missing)
+        script: |
+          set -e
+          cd "$PROJECT_DIR"
+          mkdir -p assets/images
+          touch assets/images/.gitkeep || true
+
+          if [ ! -d "android" ] || [ ! -f "android/gradlew" ]; then
+            echo "android/ not found (or missing gradlew). Generating a fresh android/ folder..."
+            rm -rf /tmp/nw_tmp
+            flutter create /tmp/nw_tmp --org com.nutriwalk --project-name nutriwalk_ai --platforms=android
+            rsync -a /tmp/nw_tmp/android ./
+            rsync -a /tmp/nw_tmp/.metadata ./ || true
+          fi
+
+      - name: Enable core library desugaring (required by flutter_local_notifications)
+        script: |
+          set -e
+          cd "$PROJECT_DIR"
+
+          python3 - <<'PY'
+          import re, pathlib, sys
+
+          DESUGAR = "com.android.tools:desugar_jdk_libs:2.0.4"
+          groovy = pathlib.Path("android/app/build.gradle")
+          kts = pathlib.Path("android/app/build.gradle.kts")
+
+          def ensure_groovy(text: str) -> str:
+              # compileOptions + coreLibraryDesugaringEnabled
+              if "compileOptions" not in text:
+                  text = re.sub(r"(android\s*\{\s*)",
+                                r"\1\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_1_8\n        targetCompatibility JavaVersion.VERSION_1_8\n        coreLibraryDesugaringEnabled true\n    }\n",
+                                text, count=1)
+              if "coreLibraryDesugaringEnabled" not in text:
+                  text = re.sub(r"(compileOptions\s*\{\s*)",
+                                r"\1\n        coreLibraryDesugaringEnabled true\n",
+                                text, count=1)
+
+              dep_line = f"    coreLibraryDesugaring '{DESUGAR}'"
+              if "desugar_jdk_libs" not in text:
+                  if re.search(r"dependencies\s*\{", text):
+                      text = re.sub(r"(dependencies\s*\{\s*)", r"\1\n" + dep_line + "\n", text, count=1)
+                  else:
+                      text += "\n\ndependencies {\n" + dep_line + "\n}\n"
+              return text
+
+          def ensure_kts(text: str) -> str:
+              if "compileOptions" not in text:
+                  text = re.sub(r"(android\s*\{\s*)",
+                                r"\1\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_1_8\n        targetCompatibility = JavaVersion.VERSION_1_8\n        isCoreLibraryDesugaringEnabled = true\n    }\n",
+                                text, count=1)
+              if "isCoreLibraryDesugaringEnabled" not in text:
+                  text = re.sub(r"(compileOptions\s*\{\s*)",
+                                r"\1\n        isCoreLibraryDesugaringEnabled = true\n",
+                                text, count=1)
+
+              dep_line = f"    coreLibraryDesugaring(\"{DESUGAR}\")"
+              if "desugar_jdk_libs" not in text:
+                  if re.search(r"dependencies\s*\{", text):
+                      text = re.sub(r"(dependencies\s*\{\s*)", r"\1\n" + dep_line + "\n", text, count=1)
+                  else:
+                      text += "\n\ndependencies {\n" + dep_line + "\n}\n"
+              return text
+
+          if groovy.exists():
+              p = groovy
+              s = p.read_text(encoding="utf-8")
+              p.write_text(ensure_groovy(s), encoding="utf-8")
+              print(f"Patched {p}")
+          elif kts.exists():
+              p = kts
+              s = p.read_text(encoding="utf-8")
+              p.write_text(ensure_kts(s), encoding="utf-8")
+              print(f"Patched {p}")
+          else:
+              print("No android/app/build.gradle(.kts) found to patch", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+          echo "---- Patched build.gradle (first 160 lines) ----"
+          (sed -n '1,160p' android/app/build.gradle 2>/dev/null || true)
+          (sed -n '1,180p' android/app/build.gradle.kts 2>/dev/null || true)
+
+      - name: Get packages
+        script: |
+          set -e
+          cd "$PROJECT_DIR"
+          flutter pub get
+
+      - name: Build debug APK
+        script: |
+          set -e
+          cd "$PROJECT_DIR"
+          flutter build apk --debug
+
+    artifacts:
+      - $PROJECT_DIR/build/app/outputs/flutter-apk/app-debug.apk
